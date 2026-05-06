@@ -1,13 +1,26 @@
 {
   "name": "@kvmfleet/mcp",
   "version": "0.1.0",
-  "description": "KVM Fleet — MCP server (read-only).",
+  "description": "Read-only MCP server for KVM Fleet. Lists devices, queries the audit log, verifies hash-chain integrity, lists open console sessions.",
+  "homepage": "https://kvmfleet.io",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/patrickattard/KVMFleet.git",
+    "directory": "kvmfleet/mcp"
+  },
+  "license": "MIT",
+  "keywords": ["mcp", "model-context-protocol", "kvm", "kvmfleet", "pikvm", "claude-desktop"],
   "type": "module",
   "bin": {
     "kvmfleet-mcp": "./dist/index.js"
   },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts"
   },

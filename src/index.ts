@@ -27,8 +27,8 @@ const TOKEN = process.env.KVMFLEET_TOKEN;
 
 if (!TOKEN) {
   console.error(
-    "KVMFLEET_TOKEN env var is required. Get a token by logging in to the dashboard"
-    + " and visiting Settings → API Tokens (or paste a session JWT for a smoke test)."
+    "KVMFLEET_TOKEN env var is required. Mint one at"
+    + " https://app.kvmfleet.io/account → API tokens. Tokens start with `kvmf_`."
   );
   process.exit(2);
 }
