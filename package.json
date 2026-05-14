@@ -5,9 +5,9 @@
   "homepage": "https://kvmfleet.io",
   "repository": {
     "type": "git",
-    "url": "https://github.com/patrickattard/KVMFleet.git",
-    "directory": "kvmfleet/mcp"
+    "url": "https://github.com/KVMFleet/mcp.git"
   },
+  "bugs": "https://github.com/KVMFleet/mcp/issues",
   "license": "MIT",
   "keywords": ["mcp", "model-context-protocol", "kvm", "kvmfleet", "pikvm", "claude-desktop"],
   "type": "module",
