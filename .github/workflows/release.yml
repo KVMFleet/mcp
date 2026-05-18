@@ -1,0 +1,55 @@
+name: Release
+
+# Tag-driven publish to npm with provenance attestation.
+#
+# Provenance via GitHub OIDC — npm verifies the publish came from this
+# repo, this workflow, this tag, and stamps the package metadata on
+# npmjs.com with a green "Provenance" badge. Verifiable by anyone with
+# `npm view @kvmfleet/mcp --json | jq '.dist.attestations'`.
+#
+# Requires:
+#   - `NPM_TOKEN` repo secret: granular access token with publish
+#     permission on @kvmfleet/* and "Bypass 2FA" enabled. Generate at
+#     https://www.npmjs.com/settings/~/tokens/granular-access-tokens/new
+#   - `id-token: write` permission below (for the OIDC token).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # npm provenance via GitHub OIDC
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify package.json version matches the git tag
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VER" != "$TAG_VER" ]; then
+            echo "::error::package.json version ($PKG_VER) does not match tag ($TAG_VER)" >&2
+            exit 1
+          fi
+
+      - name: Publish to npm with provenance
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
