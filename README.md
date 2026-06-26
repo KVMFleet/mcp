@@ -17,6 +17,9 @@ server-side.
 - *"What alerts fired overnight?"*
 - *"Verify my audit log integrity."*
 - *"When was my audit chain last anchored to a witness?"*
+- *"Why was alice@acme.co denied access to srv-pdx-3 yesterday?"* (logged decision + reason)
+- *"Show the CPU-temp trend for R7525-NORD-1 over the last 12 hours."*
+- *"Run the `compliance-evidence` workflow for ISO 27001 and give me an auditor link."* (prompt)
 
 **Write mode** (opt-in, see below):
 
@@ -28,23 +31,36 @@ server-side.
 
 ## Tools
 
-### Reads (11 — always available)
+### Reads (always available)
 
 | Tool | Maps to |
 |---|---|
 | `list_devices` | `GET /v1/devices` |
 | `get_device_health` | `GET /v1/devices/{id}` |
+| `get_power_state` | `GET /v1/devices/{id}/power` |
+| `get_device_metrics` | `GET /v1/devices/{id}/metrics` |
 | `query_audit_log` | `GET /v1/audit/events` |
 | `verify_audit_integrity` | `GET /v1/audit/integrity` |
+| `get_audit_chain_head` | `GET /v1/audit/head` |
+| `get_inclusion_proof` | `POST /v1/audit/inclusion-proof` |
+| `list_audit_witnesses` | `GET /v1/audit-witnesses` |
 | `list_open_console_sessions` | `GET /v1/console-sessions?open_only=true` |
 | `list_access_grants` | `GET /v1/access-grants` |
-| `list_alerts` | `GET /v1/alerts/history` |
 | `list_policies` | `GET /v1/policies` |
+| `list_policy_evaluations` | `GET /v1/policy-evaluations` |
+| `list_alerts` | `GET /v1/alerts/history` |
 | `list_isos` | `GET /v1/isos` |
-| `get_audit_chain_head` | `GET /v1/audit/head` |
-| `get_compliance_score` | `POST /v1/reports/{framework}` |
+| `list_team` | `GET /v1/team` |
+| `get_compliance_config` | `GET /v1/compliance` |
+| `get_compliance_score` | `POST /v1/reports/{framework}?format=json` |
+| `render_compliance_report` | `POST /v1/reports/{framework}` (json / csv) |
+| `list_report_shares` | `GET /v1/report-shares` |
 
-### Writes (10 — opt-in via `KVMFLEET_MCP_ALLOW_WRITES=true`)
+`list_policy_evaluations` returns logged past decisions — each with one
+`result` and one human-readable `reason`. It is not a live rule-by-rule
+trace.
+
+### Writes (opt-in via `KVMFLEET_MCP_ALLOW_WRITES=true`)
 
 | Tool | Maps to | Confirm? |
 |---|---|---|
@@ -58,10 +74,25 @@ server-side.
 | `end_console_session` | `POST /v1/console-sessions/{id}:end` | yes |
 | `acknowledge_alert` | `POST /v1/alerts/history/{id}/acknowledge` | — |
 | `resolve_alert` | `POST /v1/alerts/history/{id}/resolve` | — |
+| `create_report_share` | `POST /v1/report-shares` | yes (publishes an external link) |
 
 Write tools requiring `confirm: true` will refuse the call with a
 clear error if the LLM omits the flag. This protects against
 "AI accidentally power-cycled prod".
+
+## Prompts
+
+Curated, one-shot governance workflows — invoke them as slash-commands in
+clients that surface MCP prompts (e.g. Claude Desktop). Each composes only
+the tools above and is verb-bounded: it assembles and summarises; it never
+attests, detects, or diagnoses.
+
+| Prompt | Composes | Produces |
+|---|---|---|
+| `compliance-evidence <framework>` | `render_compliance_report` + `get_inclusion_proof` + (writes) `create_report_share` | an evidence pack: report summary, offline-verifiable proof bundle, optional auditor link |
+| `access-review [days]` | `list_access_grants` + `query_audit_log` | a who-accessed-what summary over the window for a human reviewer |
+| `audit-integrity-check` | `verify_audit_integrity` + `get_audit_chain_head` | the chain re-walk result + current chain head |
+| `policy-posture` | `list_policies` + `list_policy_evaluations` | configured rules + how they have been deciding access |
 
 ## Install
 

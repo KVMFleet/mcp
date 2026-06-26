@@ -1,7 +1,7 @@
 {
   "name": "@kvmfleet/mcp",
-  "version": "0.2.0",
-  "description": "MCP server for KVM Fleet. 11 read tools (devices, audit log, integrity, sessions, access grants, alerts, policies, ISOs, chain head, compliance score) and 10 opt-in write tools (power actions, JIT access, ISO mount, alert ack, session end). All calls go through the platform REST API; server-side RBAC + policy + JIT + audit apply.",
+  "version": "0.3.1",
+  "description": "MCP server for KVM Fleet — let an AI assistant read your fleet, audit log, and compliance state and (opt-in) act on it. Includes curated governance prompts. All calls go through the platform REST API, so RBAC, policy, JIT access, and audit apply.",
   "homepage": "https://kvmfleet.io",
   "repository": {
     "type": "git",

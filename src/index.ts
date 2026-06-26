@@ -17,6 +17,12 @@
  * revoke_access, mount_iso, end_console_session) additionally require an
  * explicit `confirm: true` argument the LLM must construct.
  *
+ * Prompts: curated governance workflows (compliance-evidence, access-review,
+ * audit-integrity-check, policy-posture) that compose the read/generate tools
+ * above into a one-shot operator task. Each prompt only orchestrates tools that
+ * map to shipped endpoints, and its language is verb-bounded — it assembles and
+ * summarises; it never claims to attest, detect, or diagnose.
+ *
  * Transport: stdio (the canonical local MCP transport).
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -24,13 +30,15 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  ListPromptsRequestSchema,
+  GetPromptRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 const API = process.env.KVMFLEET_API ?? "http://localhost:18000";
 const TOKEN = process.env.KVMFLEET_TOKEN;
 const WRITES_ENABLED = process.env.KVMFLEET_MCP_ALLOW_WRITES === "true";
-const VERSION = "0.2.0";
+const VERSION = "0.3.1";
 
 if (!TOKEN) {
   console.error(
@@ -55,7 +63,10 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     },
   });
   if (!r.ok) {
-    const text = await r.text();
+    // Surface a bounded slice of the upstream body so a large or unexpectedly
+    // detailed error response can't be dumped verbatim into the model's
+    // context. The platform returns generic error detail; we cap defensively.
+    const text = (await r.text()).slice(0, 500);
     throw new Error(`HTTP ${r.status} on ${path}: ${text}`);
   }
   // Some endpoints return 204 No Content; tolerate empty body.
@@ -152,6 +163,39 @@ const AlertIdArgs = z.object({
   alert_id: z.string().uuid(),
 }).strict();
 
+const Frameworks = ["soc2", "iso27001", "nis2", "dora", "hipaa", "pci_dss", "gdpr"] as const;
+const Ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "expected YYYY-MM-DD");
+
+const DeviceMetricsArgs = z.object({
+  device_id: z.string().uuid(),
+  hours: z.number().int().min(1).max(2160).default(24),
+  max_points: z.number().int().min(10).max(1000).default(200),
+}).strict();
+
+const RenderReportArgs = z.object({
+  framework: z.enum(Frameworks),
+  format: z.enum(["json", "csv"]).default("json"),
+  from_date: Ymd.optional(),
+  to_date: Ymd.optional(),
+}).strict();
+
+const InclusionProofArgs = z.object({
+  from_date: Ymd,
+  to_date: Ymd,
+  device_ids: z.array(z.string().uuid()).optional(),
+  action_prefixes: z.array(z.string()).optional(),
+}).strict();
+
+const CreateShareArgs = z.object({
+  framework: z.enum(Frameworks),
+  from_date: Ymd.optional(),
+  to_date: Ymd.optional(),
+  expires_days: z.number().int().min(1).max(365).optional(),
+  ip_allowlist: z.array(z.string()).optional(),
+  confirm: z.boolean()
+    .describe("must be true — mints an externally-reachable auditor link to your report"),
+}).strict();
+
 // --- tool descriptors ------------------------------------------------
 
 const READ_TOOLS = [
@@ -243,7 +287,7 @@ const READ_TOOLS = [
   {
     name: "get_compliance_score",
     description:
-      "Generate a compliance snapshot for a framework (soc2, iso27001, nis2, dora, hipaa, pci_dss, gdpr) and return the score block + top findings. Read-only from the operator's perspective; the platform builds a fresh report each call.",
+      "Return the machine-readable JSON compliance report for a framework (soc2, iso27001, nis2, dora, hipaa, pci_dss, gdpr) over the default period (last 3 months): score block, control results, and findings. Read-only from the operator's perspective; the platform builds a fresh report each call. For a chosen period or CSV, use render_compliance_report.",
     inputSchema: {
       type: "object",
       properties: {
@@ -255,6 +299,96 @@ const READ_TOOLS = [
       required: ["framework"],
       additionalProperties: false,
     },
+  },
+  {
+    name: "render_compliance_report",
+    description:
+      "Render a compliance report for a framework over an explicit period, as json or csv, returned inline. PDF/HTML delivery is via create_report_share (an auditor link), not inline. Read-only; generates a fresh report each call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        framework: { type: "string", enum: ["soc2", "iso27001", "nis2", "dora", "hipaa", "pci_dss", "gdpr"] },
+        format: { type: "string", enum: ["json", "csv"], description: "default json" },
+        from_date: { type: "string", description: "YYYY-MM-DD; defaults to last 3 months" },
+        to_date: { type: "string", description: "YYYY-MM-DD" },
+      },
+      required: ["framework"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_inclusion_proof",
+    description:
+      "Return a Merkle inclusion-proof bundle for the audit events matching the filter — a minimum-disclosure export an auditor can verify offline with the audit-verify CLI. Filters AND together; the range must not exceed 366 days. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from_date: { type: "string", description: "YYYY-MM-DD (inclusive)" },
+        to_date: { type: "string", description: "YYYY-MM-DD (inclusive)" },
+        device_ids: { type: "array", items: { type: "string" }, description: "optional device-UUID filter" },
+        action_prefixes: { type: "array", items: { type: "string" }, description: "optional action-prefix filter, e.g. 'console.'" },
+      },
+      required: ["from_date", "to_date"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_policy_evaluations",
+    description:
+      "List logged past policy evaluations (most recent first). Each row is one decision with its result and a single human-readable reason — NOT a live rule-by-rule trace. Shows how the JIT/policy engine has been deciding access.",
+    inputSchema: {
+      type: "object",
+      properties: { limit: { type: "number", description: "1–500, default 50" } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_power_state",
+    description: "Return the last-known power state for one device (Redfish/IPMI/PDU-backed). Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: { device_id: { type: "string" } },
+      required: ["device_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_device_metrics",
+    description:
+      "Return recent health metrics (CPU temp, uptime) as a time-series for one device over the last `hours`, downsampled to at most `max_points`. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        device_id: { type: "string" },
+        hours: { type: "number", description: "1–2160 (90 days), default 24" },
+        max_points: { type: "number", description: "10–1000, default 200" },
+      },
+      required: ["device_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_team",
+    description: "List the org's members and their roles. Read-only.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "get_compliance_config",
+    description:
+      "Return the org's compliance posture: which frameworks are enabled and the audit-retention configuration. Read-only.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "list_report_shares",
+    description:
+      "List existing auditor share-links for compliance reports (framework, period, expiry, revoked, access count, IP allowlist). Read-only.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "list_audit_witnesses",
+    description:
+      "List the org's configured audit-chain witness endpoints — external anchors that countersign the audit chain. Read-only.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
 ];
 
@@ -392,6 +526,24 @@ const WRITE_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "create_report_share",
+    description:
+      "Mint a time-limited, optionally IP-allowlisted auditor link to a compliance report for a framework + period; returns the share URL. This publishes an externally-reachable link to your report, so it requires `confirm: true`. Requires org_admin (enforced server-side).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        framework: { type: "string", enum: ["soc2", "iso27001", "nis2", "dora", "hipaa", "pci_dss", "gdpr"] },
+        from_date: { type: "string", description: "YYYY-MM-DD; defaults to last 3 months" },
+        to_date: { type: "string", description: "YYYY-MM-DD" },
+        expires_days: { type: "number", description: "link lifetime in days (server-bounded)" },
+        ip_allowlist: { type: "array", items: { type: "string" }, description: "optional CIDR/IP allowlist" },
+        confirm: { type: "boolean", description: "must be true — mints an externally-reachable link" },
+      },
+      required: ["framework", "confirm"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const tools = WRITES_ENABLED ? [...READ_TOOLS, ...WRITE_TOOLS] : READ_TOOLS;
@@ -400,7 +552,7 @@ const tools = WRITES_ENABLED ? [...READ_TOOLS, ...WRITE_TOOLS] : READ_TOOLS;
 
 const server = new Server(
   { name: "kvmfleet-mcp", version: VERSION },
-  { capabilities: { tools: {} } }
+  { capabilities: { tools: {}, prompts: {} } }
 );
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -483,13 +635,72 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case "get_compliance_score": {
         const a = FrameworkArgs.parse(args);
         // POST semantics on the platform but no mutation — generates a fresh
-        // snapshot each call.
-        result = await api(`/v1/reports/${encodeURIComponent(a.framework)}`, {
+        // snapshot each call. format=json so api() returns the report; the
+        // default pdf render is a binary api() would discard as undefined.
+        result = await api(`/v1/reports/${encodeURIComponent(a.framework)}?format=json`, {
           method: "POST",
           body: "{}",
         });
         break;
       }
+      case "render_compliance_report": {
+        const a = RenderReportArgs.parse(args);
+        const q = new URLSearchParams();
+        q.set("format", a.format);
+        if (a.from_date) q.set("from_date", a.from_date);
+        if (a.to_date) q.set("to_date", a.to_date);
+        result = await api(`/v1/reports/${encodeURIComponent(a.framework)}?${q.toString()}`, {
+          method: "POST",
+          body: "{}",
+        });
+        break;
+      }
+      case "get_inclusion_proof": {
+        const a = InclusionProofArgs.parse(args);
+        result = await api("/v1/audit/inclusion-proof", {
+          method: "POST",
+          body: JSON.stringify({
+            from_date: a.from_date,
+            to_date: a.to_date,
+            device_ids: a.device_ids ?? null,
+            action_prefixes: a.action_prefixes ?? null,
+          }),
+        });
+        break;
+      }
+      case "list_policy_evaluations": {
+        const a = LimitOnlyArgs.parse(args);
+        result = await api(`/v1/policy-evaluations?limit=${a.limit}`);
+        break;
+      }
+      case "get_power_state": {
+        const a = DeviceIdArgs.parse(args);
+        result = await api(`/v1/devices/${encodeURIComponent(a.device_id)}/power`);
+        break;
+      }
+      case "get_device_metrics": {
+        const a = DeviceMetricsArgs.parse(args);
+        result = await api(
+          `/v1/devices/${encodeURIComponent(a.device_id)}/metrics?hours=${a.hours}&max_points=${a.max_points}`
+        );
+        break;
+      }
+      case "list_team":
+        NoArgs.parse(args);
+        result = await api("/v1/team");
+        break;
+      case "get_compliance_config":
+        NoArgs.parse(args);
+        result = await api("/v1/compliance");
+        break;
+      case "list_report_shares":
+        NoArgs.parse(args);
+        result = await api("/v1/report-shares");
+        break;
+      case "list_audit_witnesses":
+        NoArgs.parse(args);
+        result = await api("/v1/audit-witnesses");
+        break;
 
       // --- writes ---------------------------------------------------
       case "power_action": {
@@ -593,6 +804,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         });
         break;
       }
+      case "create_report_share": {
+        requireWrites();
+        const a = CreateShareArgs.parse(args);
+        requireConfirm(a.confirm, "create_report_share");
+        result = await api("/v1/report-shares", {
+          method: "POST",
+          body: JSON.stringify({
+            framework: a.framework,
+            from_date: a.from_date ?? null,
+            to_date: a.to_date ?? null,
+            // expires_days is a non-nullable server field with a default —
+            // only send it when the operator chose a value.
+            ...(a.expires_days != null ? { expires_days: a.expires_days } : {}),
+            ip_allowlist: a.ip_allowlist ?? null,
+          }),
+        });
+        break;
+      }
 
       default:
         throw new Error(`unknown tool: ${name}`);
@@ -607,6 +836,96 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       isError: true,
     };
   }
+});
+
+// --- prompts: curated governance workflows ----------------------------
+//
+// Each prompt only orchestrates tools that map to shipped endpoints, and
+// its language is verb-bounded: assemble / summarise / report — never
+// attest, detect, diagnose, or certify. The provenance line ("Compose
+// only these tools") keeps the workflow grep-traceable to real tools.
+
+const PROMPTS = [
+  {
+    name: "compliance-evidence",
+    description:
+      "Assemble a shareable compliance evidence pack for a framework: render the report, attach a Merkle inclusion-proof bundle, and (if writes are enabled) mint an auditor link.",
+    arguments: [
+      { name: "framework", description: "soc2 | iso27001 | nis2 | dora | hipaa | pci_dss | gdpr", required: true },
+    ],
+  },
+  {
+    name: "access-review",
+    description: "Summarise current access grants and recent access events for a periodic access review.",
+    arguments: [
+      { name: "days", description: "look-back window in days (default 90)", required: false },
+    ],
+  },
+  {
+    name: "audit-integrity-check",
+    description: "Re-walk the audit hash-chain and report whether it is intact, with the current chain head.",
+    arguments: [],
+  },
+  {
+    name: "policy-posture",
+    description: "Summarise the configured access policies and the most recent logged policy-evaluation outcomes.",
+    arguments: [],
+  },
+];
+
+function buildPrompt(name: string, a: Record<string, unknown>): string {
+  switch (name) {
+    case "compliance-evidence": {
+      const fw = String(a.framework ?? "").trim();
+      if (!fw) throw new Error("compliance-evidence requires a `framework` argument");
+      return [
+        `Assemble a compliance evidence pack for the **${fw}** framework. Compose only these KVM Fleet MCP tools, in order:`,
+        `1. render_compliance_report(framework="${fw}", format="json") — read the current report content (score block + findings).`,
+        `2. get_inclusion_proof(from_date, to_date) for the same period — attach a Merkle inclusion-proof bundle the auditor can verify offline.`,
+        `3. If write tools are enabled, create_report_share(framework="${fw}", confirm=true) — mint a time-limited auditor link and report the URL. If writes are disabled, say so and skip this step.`,
+        ``,
+        `Present the result as an evidence pack: the report summary, the proof-bundle reference, and the share link if created. Do not attest, certify, or claim the organisation "is compliant" — you are assembling evidence, not signing off.`,
+      ].join("\n");
+    }
+    case "access-review": {
+      const days = Number(a.days ?? 90) || 90;
+      return [
+        `Produce an access review over the last ${days} days. Compose only these tools:`,
+        `- list_access_grants() — current and recent grants.`,
+        `- query_audit_log(...) for access-related actions (e.g. action="console.start") — recent access events.`,
+        ``,
+        `Summarise who currently holds access and what was accessed and when. Do not flag "risk" or "anomalies" or claim to detect over-privilege — present the logged grants and events for a human reviewer to judge.`,
+      ].join("\n");
+    }
+    case "audit-integrity-check":
+      return [
+        `Check the audit chain integrity. Compose only these tools:`,
+        `- verify_audit_integrity() — server-side re-walk of the hash chain.`,
+        `- get_audit_chain_head() — the current chain head.`,
+        ``,
+        `Report whether the re-walk is intact and the chain-head value. Do not claim the log is "tamper-proof" — report the verification result as returned.`,
+      ].join("\n");
+    case "policy-posture":
+      return [
+        `Summarise the org's access-policy posture. Compose only these tools:`,
+        `- list_policies() — the configured rules.`,
+        `- list_policy_evaluations() — recent logged decisions (each has one result + one reason; this is not a live rule-by-rule trace).`,
+        ``,
+        `Present the configured rules and how they have been deciding access. Do not "explain why" a specific decision was made beyond the logged reason, and do not simulate hypothetical decisions.`,
+      ].join("\n");
+    default:
+      throw new Error(`unknown prompt: ${name}`);
+  }
+}
+
+server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: PROMPTS }));
+
+server.setRequestHandler(GetPromptRequestSchema, async (req) => {
+  const { name, arguments: a = {} } = req.params;
+  const text = buildPrompt(name, a as Record<string, unknown>);
+  return {
+    messages: [{ role: "user", content: { type: "text", text } }],
+  };
 });
 
 const transport = new StdioServerTransport();
